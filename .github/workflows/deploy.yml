@@ -6,13 +6,151 @@ on:
       - main
   workflow_dispatch:
 
-jobs:
-  deploy:
-    runs-on: ubuntu-latest
+  permissions:
+    contents: read
 
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+jobs: 
+deploy:
+  runs-on: ubuntu-latest
 
-      - name: Confirm deployment
-        run: echo "Portfolio deployment workflow started!"
+  steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Build Docker image
+      run: |
+        docker build -t lisa-portfolio:${{ github.sha }} .
+        docker save lisa-portfolio:${{ github.sha }} -o portfolio.tar
+
+    - name: Configure secure SSH
+      env:
+        SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_KEY }}
+        KNOWN_HOSTS: ${{ secrets.EC2_KNOWN_HOSTS }}
+      run: |
+        mkdir -p ~/.ssh
+        chmod 700 ~/.ssh
+        printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/ec2_key
+        printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+        chmod 600 ~/.ssh/ec2_key ~/.ssh/known_hosts
+        ssh-keygen -y -f ~/.ssh/ec2_key > /dev/null
+  
+    - name: Copy Docker image to EC2
+      env:
+        EC2_HOST: ${{ secrets.EC2_HOST }}
+        EC2_USER: ${{ secrets.EC2_USER }}
+      run: |
+        scp -i ~/.ssh/ec2_key \
+        -o StrictHostKeyChecking=yes \
+        -o UserKnownHostsFile=~/.ssh/known_hosts \
+        portfolio.tar \
+        "${EC2_USER}@${EC2_HOST}:/home/ubuntu/portfolio-${GITHUB_SHA}.tar"
+    - name: Deploy with rollback protection
+      env:
+        EC2_HOST: ${{ secrets.EC2_HOST }}
+        EC2_USER: ${{ secrets.EC2_USER }}
+      run: |
+        ssh -i ~/.ssh/ec2_key \
+        -o StrictHostKeyChecking=yes \
+        -o UserKnownHostsFile=~/.ssh/known_hosts \
+        "${EC2_USER}@${EC2_HOST}" \
+        "IMAGE_TAG='${GITHUB_SHA}' bash -s" <<'REMOTE'
+      set -Eeuo pipefail
+
+      IMAGE="lisa-portfolio:${IMAGE_TAG}"
+      ARCHIVE="/home/ubuntu/portfolio-${IMAGE_TAG}.tar"
+      docker load -i "$ARCHIVE"
+      # Test the new image before replacing the live website.
+      docker rm -f lisa-portfolio-candidate 2>/dev/null || true
+      
+      docker run -d \
+        --name lisa-portfolio-candidate \
+        -p 127.0.0.1"18082:80 \
+        "$IMAGE"
+
+      HEALTHY=false
+      for i in {1..12}; do
+        if curl -fsS http://127.0.0.1:18081/ >/dev/null; then
+          HEALTHY=true
+          break
+        fi
+        sleep 2
+      done
+
+      docker rm -f lisa-portfolio-candidate
+
+      if [ "$HEALTHY" != true ]; then
+        echo "New image failed its test. Existing website remains untouched."
+        exit 1
+      fi
+
+      # Preserve the current live container for rollback.
+      OLD_EXISTS=false
+      if docker inspect lisa-portfolio >/dev/null 2>&1; then
+        docker stop lisa-portfolio
+        docker rename lisa-portfolio lisa-portfolio-rollback
+        OLD_EXISTS=true
+      fi
+      # Start the new version.
+      if ! docker run -d \
+        --restart unless-stopped \
+        --name lisa-portfolio \
+        -p 80:80 \
+        "$IMAGE"; then
+
+        docker rm -f lisa-portfolio 2>/dev/null || true
+
+        if [ "$OLD_EXISTS" = true ]; then
+          docker rename lisa-portfolio-rollback lisa-portfolio
+          docker start lisa-portfolio
+        fi
+
+        exit 1
+      fi
+
+      # Verify the new live container.
+      LIVE_HEALTHY=false
+      for i in {1..12}; do
+        if curl -fsS http://localhost/ >/dev/null; then
+          LIVE_HEALTHY=true
+          break
+        fi
+        sleep
+      done
+
+      if [ "$LIVE_HEALTHY" != true ]; then
+        docker rm -f lisa-portfolio
+
+        if [ "$OLD_EXISTS" = true ]; then
+          docker rename lisa-portfolio-rollback lisa-portfolio
+          docker start lisa-portfolio
+        fi
+
+        echo "Deployment failed. Previous version restored."
+        exit 1
+      fi
+
+      # Remove the old container only after success.
+      if [ "$OLD_EXISTS" = true ]; then
+        docker rm -f lisa-portfolio-rollback
+      fi
+
+      rm -f "$ARCHIVE"
+      echo "Deployment successful: $IMAGE"
+      REMOTE
+
+    - name: Verify public website
+      env:
+        EC2_HOST: ${{ secrets.EC2_HOST }}
+      run: |
+        for i in {1..12}; do
+          if curl -fsS "http://${EC2_HOST}/" >/dev/null; then
+            echo "Public portfolio health check passed!"
+            exit 0
+          fi
+          sleep
+        done
+
+        echo "Public website health check failed!"
+        exit 1
+          
+
