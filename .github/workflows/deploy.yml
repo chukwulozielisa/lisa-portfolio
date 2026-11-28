@@ -64,7 +64,7 @@ jobs:
         
         docker run -d \
           --name lisa-portfolio-candidate \
-          -p 127.0.0.1"18082:80 \
+            -p 127.0.0.1:18081:80 \
           "$IMAGE"
   
         HEALTHY=false
@@ -114,7 +114,7 @@ jobs:
             LIVE_HEALTHY=true
             break
           fi
-          sleep
+          sleep 2
         done
   
         if [ "$LIVE_HEALTHY" != true ]; then
